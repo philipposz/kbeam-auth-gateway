@@ -7,13 +7,18 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
 from .config import Settings
 from .models import AuditRecord, ChallengeRecord, SessionRecord, TicketRecord, WalletRecord
 from .time import isoformat_utc, utc_now
+
+# How long records stay that no login needs any more. Everything else that
+# expires (open tickets, challenges, sessions) keeps its own cleanup.
+APPROVED_TICKET_RETENTION = timedelta(hours=24)  # counted from the ticket's expiry
+AUDIT_RETENTION = timedelta(days=30)
 
 
 class AuthStore(Protocol):
@@ -25,6 +30,7 @@ class AuthStore(Protocol):
     ) -> tuple[TicketRecord, SessionRecord | None]: ...
     def bootstrap(self, settings: Settings) -> None: ...
     def purge_expired(self) -> None: ...
+    def purge_retained(self) -> bool: ...
     def pending_ticket_count(self) -> int: ...
     def create_ticket(self, ticket: TicketRecord) -> None: ...
     def get_ticket(self, ticket_id: str) -> TicketRecord | None: ...
@@ -245,6 +251,18 @@ class InMemoryStore(AtomicOperations):
                 if session.expiresAt <= now:
                     self.sessions.pop(session_id, None)
 
+    def purge_retained(self) -> bool:
+        now = utc_now()
+        with self.lock:
+            for ticket_id, ticket in list(self.tickets.items()):
+                if (ticket.status == "approved"
+                        and ticket.expiresAt <= now - APPROVED_TICKET_RETENTION):
+                    self.tickets.pop(ticket_id, None)
+            self.audit = [
+                record for record in self.audit if record.createdAt > now - AUDIT_RETENTION
+            ]
+        return False
+
     def pending_ticket_count(self) -> int:
         self.purge_expired()
         with self.lock:
@@ -346,7 +364,7 @@ class InMemoryStore(AtomicOperations):
         with self.lock:
             self.audit.append(
                 AuditRecord(
-                    id=len(self.audit) + 1,
+                    id=self.audit[-1].id + 1 if self.audit else 1,
                     event=event,
                     address=address.strip().lower() if address else None,
                     result=result,
@@ -511,6 +529,20 @@ class SQLiteStore(AtomicOperations):
             self._execute("delete from tickets where expires_at <= ? and status != 'approved'", (now,))
             self._execute("delete from challenges where expires_at <= ?", (now,))
             self._execute("delete from sessions where expires_at <= ?", (now,))
+
+    def purge_retained(self) -> bool:
+        """Delete old approved tickets and audit records; true if more may be waiting."""
+        with self.atomic():
+            now = self._now()
+            self._execute(
+                "delete from tickets where expires_at <= ? and status = 'approved'",
+                (isoformat_utc(now - APPROVED_TICKET_RETENTION),),
+            )
+            self._execute(
+                "delete from audit_log where created_at <= ?",
+                (isoformat_utc(now - AUDIT_RETENTION),),
+            )
+        return False
 
     def pending_ticket_count(self) -> int:
         self.purge_expired()
@@ -942,6 +974,35 @@ class PostgresStore(SQLiteStore):
                     f"where expires_at <= ?{extra} order by expires_at, {key} "
                     "limit 128 for update skip locked)", (now,),
                 )
+
+    def purge_retained(self) -> bool:
+        # One bounded statement that commits by itself. Of all processes and
+        # hosts one deletes at a time; the others find nothing to do.
+        row = self._one(
+            """
+            with turn as materialized (
+                select pg_try_advisory_xact_lock(720072, 2) as mine
+            ), old_tickets as (
+                delete from tickets where ticket_id in (
+                    select ticket_id from tickets, turn
+                    where mine and status = 'approved' and expires_at <=
+                        to_char((now() - ?) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                    order by expires_at, ticket_id limit 128 for update of tickets skip locked
+                ) returning 1
+            ), old_audit as (
+                delete from audit_log where id in (
+                    select id from audit_log, turn
+                    where mine and created_at <=
+                        to_char((now() - ?) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                    order by created_at, id limit 128
+                ) returning 1
+            )
+            select (select count(*) from old_tickets) as tickets,
+                   (select count(*) from old_audit) as audit
+            """,
+            (APPROVED_TICKET_RETENTION, AUDIT_RETENTION),
+        )
+        return max(row["tickets"], row["audit"]) >= 128
 
     def get_wallet(self, address: str) -> WalletRecord | None:
         with self.lock:

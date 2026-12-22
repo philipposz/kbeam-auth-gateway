@@ -15,12 +15,21 @@ after all row-lock waits. Session insertion, ticket transition and challenge
 consumption commit together. An expired session fails its direct lookup. The
 challenge bytes, signature verifier, cookies, public API and per-process rate
 limits retain their existing contracts. PostgreSQL lookups filter expiry without
-deleting unrelated rows; expired approved tickets remain readable. Ticket creation
+deleting unrelated rows; expired approved tickets remain readable until their
+retention ends. Ticket creation
 cleans at most 128 expired rows from each TTL table, skipping locked rows, before
 the capacity transaction. Capacity counts only unexpired pending tickets regardless
 of cleanup progress. Event streams use the existing bounded threadpool for database
 work, including rate-limit audits, and retain their one-second polling interval.
 No connection is held across an event yield or polling sleep.
+
+Approved tickets are deleted 24 hours after their expiry and audit records after 30
+days. Every process looks for them at its start and then once per hour, beside the
+logins and also without any. With PostgreSQL one statement deletes at most 128 of
+each, and an advisory lock lets one process of all hosts delete at a time; after a
+full batch the next one follows a second later. A failed cleanup logs a warning and
+is tried again in the next hour. The deletion is final: export the state first if
+older records are still needed.
 
 Before the first application statement of an operation, the retained PostgreSQL
 session must pass a writable-primary check. If the session was lost, for example

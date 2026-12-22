@@ -122,6 +122,7 @@ address. `demo` mode is available only for local flow tests.
 ## Production Features
 
 - SQLite or Postgres-backed tickets, sessions, wallets, and audit log
+- approved tickets are deleted 24 hours after their expiry, audit records after 30 days
 - wallet policy: `open` for demos or `allowlist` for protected deployments
 - admin API protected by `KBEAM_AUTH_ADMIN_TOKEN`
 - per-IP rate limits for ticket creation, polling, SSE, challenge, approval, and admin routes

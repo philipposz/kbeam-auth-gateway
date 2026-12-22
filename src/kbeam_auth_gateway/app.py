@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import logging
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated
@@ -31,6 +33,9 @@ from .time import isoformat_utc, utc_after, utc_now
 from .verifier import SignatureVerificationError, verify_signature
 
 STATIC_DIR = Path(__file__).parent / "static"
+RETENTION_INTERVAL_SECONDS = 3600
+
+logger = logging.getLogger(__name__)
 
 
 def _api_base_url(settings: Settings) -> str:
@@ -232,11 +237,33 @@ def create_app(settings: Settings | None = None, store: AuthStore | None = None)
     store = store or create_store(settings)
     store.bootstrap(settings)
 
+    async def purge_retained() -> bool:
+        try:
+            return await run_in_threadpool(store.purge_retained)
+        except Exception as exc:  # noqa: BLE001 - logins go on, the next hour tries again
+            logger.warning("Cleanup of old tickets and audit records failed: %s", type(exc).__name__)
+            return False
+
+    async def purge_retained_hourly(more: bool) -> None:
+        while True:
+            await asyncio.sleep(1 if more else RETENTION_INTERVAL_SECONDS)
+            more = await purge_retained()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Beside the logins and also without any: once at the start, then hourly.
+        cleanup = asyncio.create_task(purge_retained_hourly(await purge_retained()))
+        try:
+            yield
+        finally:
+            cleanup.cancel()
+
     app = FastAPI(
         title="KBeam Auth Gateway",
         version="0.1.0",
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.store = store

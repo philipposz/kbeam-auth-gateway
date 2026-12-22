@@ -33,6 +33,8 @@ import kbeam_auth_gateway.app as app_module
 from kbeam_auth_gateway.app import create_app
 from kbeam_auth_gateway.models import SessionRecord, TicketRecord
 from kbeam_auth_gateway.store import (
+    APPROVED_TICKET_RETENTION,
+    AUDIT_RETENTION,
     InMemoryStore,
     PostgresStore,
     SQLiteStore,
@@ -666,6 +668,128 @@ def test_pg_addressed_expiry_reads_and_cap_do_not_require_cleanup(pg_database, m
     assert store._one("select count(*) as count from tickets")["count"] == 3
     assert store._one("select count(*) as count from challenges")["count"] == 1
     assert store._one("select count(*) as count from sessions")["count"] == 1
+
+
+def _age_audit(store, event, age):
+    store.add_audit(event)
+    created = utc_now() - age
+    if isinstance(store, InMemoryStore):
+        store.audit[-1] = store.audit[-1].model_copy(update={"createdAt": created})
+    else:
+        store._execute("update audit_log set created_at = ? where event = ?",
+                       (isoformat_utc(created), event))
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_retention_deletes_only_old_approved_tickets_and_audit_records(backend, tmp_path, request):
+    if backend == "postgres":
+        store = request.getfixturevalue("pg_database")[0]()
+    else:
+        store = InMemoryStore() if backend == "memory" else SQLiteStore(str(tmp_path / "r.sqlite3"))
+    assert timedelta(hours=24) == APPROVED_TICKET_RETENTION
+    assert timedelta(days=30) == AUDIT_RETENTION
+    minute = timedelta(minutes=1)
+    for identifier, status, expired_for in (
+        ("approved_before", "approved", timedelta(hours=24) - minute),
+        ("approved_after", "approved", timedelta(hours=24) + minute),
+        ("open", "pending", -5 * minute),
+        # An expired open ticket is left to the existing cleanup.
+        ("open_expired", "pending", timedelta(days=40)),
+        ("denied_expired", "denied", timedelta(days=40)),
+    ):
+        ticket = _ticket(identifier)
+        ticket.status, ticket.expiresAt = status, utc_now() - expired_for
+        store.create_ticket(ticket)
+    store.create_session(SessionRecord(
+        sessionId="session_old", address="kaspa:synthetic", network="mainnet", publicKey="synthetic",
+        issuedAt=utc_now() - timedelta(days=41), expiresAt=utc_now() - timedelta(days=40),
+        challengeId="synthetic",
+    ))
+    _age_audit(store, "audit_after", timedelta(days=30) + minute)
+    _age_audit(store, "audit_before", timedelta(days=30) - minute)
+
+    assert store.purge_retained() is False
+
+    if backend == "memory":
+        tickets, sessions = set(store.tickets), set(store.sessions)
+    else:
+        tickets = {row["ticket_id"] for row in store._all("select ticket_id from tickets")}
+        sessions = {row["session_id"] for row in store._all("select session_id from sessions")}
+    assert tickets == {"approved_before", "open", "open_expired", "denied_expired"}
+    assert sessions == {"session_old"}
+    assert [record.event for record in store.list_audit()] == ["audit_before"]
+    store.add_audit("audit_new")
+    records = store.list_audit()
+    assert [record.event for record in records] == ["audit_new", "audit_before"]
+    assert len({record.id for record in records}) == 2
+
+
+def test_pg_retention_is_bounded_and_runs_in_one_process_at_a_time(pg_database):
+    factory, dsn = pg_database
+    store = factory()
+    old = isoformat_utc(utc_now() - timedelta(days=31))
+    for n in range(130):
+        ticket = _ticket(f"approved_{n:03}")
+        ticket.status, ticket.expiresAt = "approved", utc_now() - timedelta(days=2)
+        store.create_ticket(ticket)
+    store._execute("insert into audit_log (event, result, details, created_at) "
+                   "select 'old', 'ok', '{}', ? from generate_series(1, 200)", (old,))
+
+    def left():
+        return tuple(store._one(f"select count(*) as count from {table}")["count"]
+                     for table in ("tickets", "audit_log"))
+
+    with psycopg.connect(dsn, autocommit=True) as other_host:
+        other_host.execute("begin")
+        other_host.execute("select pg_advisory_xact_lock(720072, 2)")
+        assert store.purge_retained() is False
+        assert left() == (130, 200)
+        other_host.execute("commit")
+    assert store.purge_retained() is True
+    assert left() == (2, 72)
+    assert store.purge_retained() is False
+    assert left() == (0, 0)
+    # The lock went with the statement: the next process gets its turn.
+    assert factory()._one("select pg_try_advisory_xact_lock(720072, 2) as mine")["mine"]
+
+
+def test_retention_runs_at_the_start_and_hourly_without_any_login(monkeypatch, caplog):
+    store = InMemoryStore()
+    calls, results = [], iter([True, True, False, RuntimeError("synthetic"), False])
+    pauses, done = [], threading.Event()
+
+    def purge_retained():
+        assert threading.get_ident() != loop_thread[0]
+        calls.append(len(pauses))
+        result = next(results)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def pause(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 5:
+            done.set()
+            await asyncio.Event().wait()
+
+    loop_thread = [None]
+    app = create_app(settings=_settings(allowed_wallets=()), store=store)
+    monkeypatch.setattr(store, "purge_retained", purge_retained)
+
+    async def exercise():
+        loop_thread[0] = threading.get_ident()
+        async with app.router.lifespan_context(app):
+            assert calls == [0], "the first cleanup belongs to the start"
+            while not done.is_set():
+                await real_sleep(0.01)
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(app_module.asyncio, "sleep", pause)
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+    assert calls == [0, 1, 2, 3, 4]
+    assert pauses == [1, 1, 3600, 3600, 3600]
+    assert "Cleanup of old tickets and audit records failed: RuntimeError" in caplog.text
+    assert "synthetic" not in caplog.text
 
 
 def test_pg_cleanup_is_bounded_and_skips_locked_tickets(pg_database):
