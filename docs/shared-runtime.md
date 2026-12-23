@@ -20,7 +20,7 @@ retention ends. Ticket creation
 cleans at most 128 expired rows from each TTL table, skipping locked rows, before
 the capacity transaction. Capacity counts only unexpired pending tickets regardless
 of cleanup progress. Event streams use the existing bounded threadpool for database
-work, including rate-limit audits, and retain their one-second polling interval.
+work, including rate-limit audits, and look for a change every two seconds.
 No connection is held across an event yield or polling sleep. On a stop the service
 gives running requests five seconds and then closes what is still open, such as
 event streams; keep the stop timeout of the service manager longer than that.

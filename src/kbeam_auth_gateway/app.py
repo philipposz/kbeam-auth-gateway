@@ -34,6 +34,7 @@ from .verifier import SignatureVerificationError, verify_signature
 
 STATIC_DIR = Path(__file__).parent / "static"
 RETENTION_INTERVAL_SECONDS = 3600
+EVENT_INTERVAL_SECONDS = 2
 
 logger = logging.getLogger(__name__)
 
@@ -453,7 +454,7 @@ def create_app(settings: Settings | None = None, store: AuthStore | None = None)
                 if current.status == "approved":
                     yield f"event: approved\ndata: {json.dumps(payload)}\n\n"
                     break
-                await asyncio.sleep(1)
+                await asyncio.sleep(EVENT_INTERVAL_SECONDS)
 
         return StreamingResponse(
             event_stream(),

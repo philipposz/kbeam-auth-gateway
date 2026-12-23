@@ -1023,6 +1023,46 @@ def test_sse_reads_and_rate_limit_audit_never_block_event_loop(monkeypatch):
     assert seen == ["ticket", "ticket", "session", "audit"]
 
 
+def test_events_look_every_two_seconds_and_tell_the_approval_at_the_next_look(monkeypatch):
+    store = InMemoryStore()
+    ticket = _ticket("sse_pending")
+    store.create_ticket(ticket)
+    app = create_app(settings=_settings(allowed_wallets=()), store=store)
+    looks, pauses, original = [], [], store.get_ticket
+
+    def get_ticket(identifier):
+        looks.append(len(pauses))
+        return original(identifier)
+
+    async def pause(seconds):
+        pauses.append(seconds)
+        assert len(pauses) < 5, "the approval was not told"
+        if len(pauses) == 3:
+            approved = original(ticket.ticketId)
+            approved.status = "approved"
+            store.save_ticket(approved)
+
+    monkeypatch.setattr(store, "get_ticket", get_ticket)
+    monkeypatch.setattr(app_module.asyncio, "sleep", pause)
+    endpoint = next(route.endpoint for route in app.routes
+                    if getattr(route, "path", "") == "/api/auth/device-login/{ticket_id}/events")
+
+    async def exercise():
+        request = Request({"type": "http", "method": "GET", "path": "/events", "headers": [],
+                           "client": ("127.0.0.1", 1), "scheme": "http", "server": ("test", 80)})
+
+        async def connected():
+            return False
+
+        monkeypatch.setattr(request, "is_disconnected", connected)
+        response = await endpoint(ticket.ticketId, request, ticket.pollToken)
+        return [part.split("\n", 1)[0] async for part in response.body_iterator]
+
+    assert asyncio.run(exercise()) == ["event: status", "event: status", "event: approved"]
+    assert pauses == [2, 2, 2]
+    assert looks == [0, 0, 1, 2, 3]  # The check of the request, then one look before each pause.
+
+
 def test_sqlite_readonly_transfer_roundtrip_empty_and_rollback_cas(pg_database, tmp_path):
     factory, _ = pg_database
     sqlite_path = tmp_path / "source.sqlite3"
