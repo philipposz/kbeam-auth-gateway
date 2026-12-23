@@ -94,8 +94,8 @@ def _ticket_status_view(ticket) -> dict:
 
 
 def _session_view(session, *, organization_slug: str = "default") -> dict:
+    # The session id is only in the HttpOnly cookie.
     return {
-        "sessionId": session.sessionId,
         "address": session.address,
         "network": session.network,
         "organizationSlug": organization_slug,

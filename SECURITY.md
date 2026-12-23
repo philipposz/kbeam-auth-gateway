@@ -22,7 +22,7 @@ Current mitigations:
 
 - short-lived tickets and challenges
 - one-time challenge approval
-- HttpOnly session cookies
+- HttpOnly session cookies; the session id is in no JSON or event response
 - configurable Secure cookie flag
 - SameSite=Lax cookies
 - native Schnorr verification over exact raw message bytes

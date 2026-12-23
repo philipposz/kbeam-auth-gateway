@@ -418,7 +418,7 @@ def test_two_apps_approve_once_and_share_poll_cookie_events_logout(backend, tmp_
         events = a.get(f"/api/auth/device-login/{ticket['ticketId']}/events",
                        params={"pollToken": ticket["pollToken"]})
         assert events.status_code == 200 and "event: approved\n" in events.text
-        assert poll.json()["session"]["sessionId"] in events.text
+        assert poll.json()["session"]["address"] in events.text
         assert a.get("/api/auth/validate").status_code == 204
         assert b.get("/api/auth/session").json()["session"]["address"] == approval["address"]
         assert a.delete("/api/auth/sessions/current").status_code == 200
@@ -768,6 +768,28 @@ def test_audit_log_links_login_and_logout_without_the_session_id(backend, tmp_pa
     ]
 
 
+def test_session_id_is_only_in_the_cookie_never_in_a_response_body():
+    store = InMemoryStore()
+    settings = _settings(allowed_wallets=(_address(_private_key()),))
+    with TestClient(create_app(settings=settings, store=store)) as client:
+        ticket, _, approval = _flow(client, store)
+        url = f"/api/auth/device-login/{ticket['ticketId']}"
+        poll_token = {"pollToken": ticket["pollToken"]}
+        responses = [
+            client.post(f"{url}/approve", json=approval),
+            client.get(url, params=poll_token),
+            client.get(f"{url}/events", params=poll_token),
+            client.get("/api/auth/session"),
+        ]
+        session_id = client.cookies.get(settings.cookie_name)
+        assert store.get_session(session_id) is not None
+        assert client.get("/api/auth/validate").status_code == 204
+    for response in responses:
+        assert response.status_code == 200
+        assert approval["address"] in response.text and "lastSeenAt" in response.text
+        assert session_id not in response.text and "sessionId" not in response.text
+
+
 def test_pg_retention_is_bounded_and_runs_in_one_process_at_a_time(pg_database):
     factory, dsn = pg_database
     store = factory()
@@ -986,7 +1008,8 @@ def test_sse_reads_and_rate_limit_audit_never_block_event_loop(monkeypatch):
         try:
             response = await endpoint(ticket.ticketId, request, ticket.pollToken)
             body = "".join([part async for part in response.body_iterator])
-            assert "event: approved" in body and "sse_session" in body
+            assert "event: approved" in body and "kaspa:synthetic" in body
+            assert "sse_session" not in body
             await progress
         finally:
             release.set()
