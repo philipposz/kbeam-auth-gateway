@@ -32,6 +32,8 @@ each, and an advisory lock lets one process of all hosts delete at a time; after
 full batch the next one follows a second later. A failed cleanup logs a warning and
 is tried again in the next hour. The deletion is final: export the state first if
 older records are still needed.
+Records written by earlier versions keep their original form until they reach that
+age.
 
 Before the first application statement of an operation, the retained PostgreSQL
 session must pass a writable-primary check. If the session was lost, for example
