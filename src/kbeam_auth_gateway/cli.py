@@ -4,6 +4,9 @@ import uvicorn
 
 from .config import Settings
 
+# On a stop running requests get this long; what is still open then is closed.
+STOP_TIMEOUT_SECONDS = 5
+
 
 def main() -> None:
     settings = Settings.from_env()
@@ -13,6 +16,7 @@ def main() -> None:
         host=host or "127.0.0.1",
         port=int(port or "18090"),
         reload=False,
+        timeout_graceful_shutdown=STOP_TIMEOUT_SECONDS,
         access_log=False,  # No client address, ticket or query in the service log.
     )
 

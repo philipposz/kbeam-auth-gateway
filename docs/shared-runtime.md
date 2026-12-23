@@ -21,7 +21,9 @@ cleans at most 128 expired rows from each TTL table, skipping locked rows, befor
 the capacity transaction. Capacity counts only unexpired pending tickets regardless
 of cleanup progress. Event streams use the existing bounded threadpool for database
 work, including rate-limit audits, and retain their one-second polling interval.
-No connection is held across an event yield or polling sleep.
+No connection is held across an event yield or polling sleep. On a stop the service
+gives running requests five seconds and then closes what is still open, such as
+event streams; keep the stop timeout of the service manager longer than that.
 
 Approved tickets are deleted 24 hours after their expiry and audit records after 30
 days. Every process looks for them at its start and then once per hour, beside the
