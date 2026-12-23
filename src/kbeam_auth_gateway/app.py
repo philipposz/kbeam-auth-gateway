@@ -28,7 +28,7 @@ from .models import (
 )
 from .protocol import build_challenge_message
 from .qr import qr_svg_for_url
-from .store import AuthStore, StoreTransitionError, create_store, new_id, new_token
+from .store import AuthStore, StoreTransitionError, create_store, new_id, new_token, session_ref
 from .time import isoformat_utc, utc_after, utc_now
 from .verifier import SignatureVerificationError, verify_signature
 
@@ -625,7 +625,7 @@ def create_app(settings: Settings | None = None, store: AuthStore | None = None)
         session_id = current_session_id(request)
         if session_id:
             store.delete_session(session_id)
-            store.add_audit("session_logout", details={"sessionId": session_id})
+            store.add_audit("session_logout", details={"sessionRef": session_ref(session_id)})
         response.delete_cookie(
             settings.cookie_name,
             domain=settings.cookie_domain or None,

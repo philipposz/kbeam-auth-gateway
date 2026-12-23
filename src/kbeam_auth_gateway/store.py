@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import secrets
 import sqlite3
@@ -71,6 +72,11 @@ def new_token() -> str:
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_urlsafe(18)}"
+
+
+def session_ref(session_id: str) -> str:
+    """Short one-way reference to a session for the audit log."""
+    return hashlib.sha256(session_id.encode()).hexdigest()[:16]
 
 
 def _parse_dt(value: str) -> datetime:
@@ -198,7 +204,7 @@ class AtomicOperations:
             self.save_ticket(ticket)
             self.delete_challenge(current.challengeId)
             self.add_audit("device_login_approve", address=current.address,
-                           details={"ticketId": ticket.ticketId, "sessionId": session.sessionId})
+                           details={"ticketId": ticket.ticketId, "sessionRef": session_ref(session.sessionId)})
             return ticket, session
 
 

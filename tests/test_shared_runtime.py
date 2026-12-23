@@ -670,8 +670,8 @@ def test_pg_addressed_expiry_reads_and_cap_do_not_require_cleanup(pg_database, m
     assert store._one("select count(*) as count from sessions")["count"] == 1
 
 
-def _age_audit(store, event, age):
-    store.add_audit(event)
+def _age_audit(store, event, age, details=None):
+    store.add_audit(event, details=details)
     created = utc_now() - age
     if isinstance(store, InMemoryStore):
         store.audit[-1] = store.audit[-1].model_copy(update={"createdAt": created})
@@ -722,6 +722,50 @@ def test_retention_deletes_only_old_approved_tickets_and_audit_records(backend, 
     records = store.list_audit()
     assert [record.event for record in records] == ["audit_new", "audit_before"]
     assert len({record.id for record in records}) == 2
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_audit_records_stay_as_written_until_they_end_after_30_days(backend, tmp_path, request):
+    if backend == "postgres":
+        store = request.getfixturevalue("pg_database")[0]()
+    else:
+        store = InMemoryStore() if backend == "memory" else SQLiteStore(str(tmp_path / "o.sqlite3"))
+    old = {"ticketId": "ticket_old", "reason": "as written"}
+    _age_audit(store, "device_login_approve", timedelta(days=30, minutes=1), old)
+    _age_audit(store, "session_logout", timedelta(days=30) - timedelta(minutes=1), old)
+    with TestClient(create_app(settings=_settings(allowed_wallets=()), store=store)):
+        pass  # The start of the service runs the first cleanup.
+    assert [(record.event, record.details) for record in store.list_audit()] == [("session_logout", old)]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_audit_log_links_login_and_logout_without_the_session_id(backend, tmp_path, request):
+    if backend == "postgres":
+        store = request.getfixturevalue("pg_database")[0]()
+    else:
+        store = InMemoryStore() if backend == "memory" else SQLiteStore(str(tmp_path / "a.sqlite3"))
+    settings = _settings(allowed_wallets=(_address(_private_key()),), admin_token="synthetic-admin")
+    session_ids = []
+    with TestClient(create_app(settings=settings, store=store)) as client:
+        for _ in range(2):
+            ticket, _, approval = _flow(client, store)
+            url = f"/api/auth/device-login/{ticket['ticketId']}"
+            assert client.post(f"{url}/approve", json=approval).status_code == 200
+            assert client.get(url, params={"pollToken": ticket["pollToken"]}).status_code == 200
+            session_ids.append(client.cookies.get(settings.cookie_name))
+            assert store.get_session(session_ids[-1]) is not None
+            assert client.delete("/api/auth/sessions/current").status_code == 200
+        audit = client.get("/api/admin/audit-log", headers={"Authorization": "Bearer synthetic-admin"})
+    assert audit.status_code == 200 and len(set(session_ids)) == 2
+    for session_id in session_ids:
+        assert session_id not in audit.text
+        assert session_id not in repr(store.list_audit())
+    refs = [hashlib.sha256(session_id.encode()).hexdigest()[:16] for session_id in session_ids]
+    assert [(record.event, record.details["sessionRef"]) for record in reversed(store.list_audit())
+            if "sessionRef" in record.details] == [
+        ("device_login_approve", refs[0]), ("session_logout", refs[0]),
+        ("device_login_approve", refs[1]), ("session_logout", refs[1]),
+    ]
 
 
 def test_pg_retention_is_bounded_and_runs_in_one_process_at_a_time(pg_database):

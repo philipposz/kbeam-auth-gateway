@@ -30,7 +30,8 @@ Current mitigations:
 - admin API protected by a bearer token
 - per-IP rate limits
 - maximum pending-ticket cap
-- audit log without secrets
+- audit log without secrets; a session appears only as `sessionRef`, the first 16
+  hex digits of the SHA-256 of its id
 - placeholder-only example configuration
 
 Planned hardening:
