@@ -13,6 +13,7 @@ def main() -> None:
         host=host or "127.0.0.1",
         port=int(port or "18090"),
         reload=False,
+        access_log=False,  # No client address, ticket or query in the service log.
     )
 
 

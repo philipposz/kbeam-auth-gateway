@@ -32,6 +32,7 @@ Current mitigations:
 - maximum pending-ticket cap
 - audit log without secrets; a session appears only as `sessionRef`, the first 16
   hex digits of the SHA-256 of its id
+- no request lines in the service log: no client address, ticket id or query
 - placeholder-only example configuration
 
 Planned hardening:
